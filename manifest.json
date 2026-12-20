@@ -1,9 +1,9 @@
 [
     {
-      "name": "Cat-Jam Synced",
-      "description": "An extension that lets a cat jam in sync with the beat of your music.",
+      "name": "Kamiping Synced",
+      "description": "Shows a head-shaking GIF next to your player, synced frame by frame to the beat of your music.",
       "preview": "marketplace/preview.gif",
-      "main": "marketplace/cat-jam.js",
+      "main": "marketplace/kamiping.js",
       "readme": "README.md"
     }
 ]

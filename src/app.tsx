@@ -1,304 +1,158 @@
 import { SettingsSection } from "spcr-settings";
-const settings = new SettingsSection("Cat-Jam Settings", "catjam-settings");
-let audioData;
+import { hyperSprite, HYPER_FRAME_COUNT } from "./resources/hyper";
 
-// Function to adjust the video playback rate based on the current track's BPM
-async function getPlaybackRate(audioData) {
-    let videoDefaultBPM = Number(settings.getFieldValue("catjam-webm-bpm"));
-    console.log(videoDefaultBPM);
-    if (!videoDefaultBPM) {
-        videoDefaultBPM = 135.48;
-    }
+// hyper.gif is a 4-frame head shake: A (left) -> B (center) -> C (right) -> D (center).
+// A and C are the "hits", so by default one full cycle spans 2 beats and A lands on a beat.
+//
+// Instead of playing a video at an estimated rate and resetting it now and then (which drifts),
+// the frame to show is computed every animation frame directly from the song position and the
+// track's beat grid. Pausing, seeking and tempo changes are therefore always in sync.
 
-    if (audioData && audioData?.track) {
-        let trackBPM = audioData?.track?.tempo  // BPM of the current track
-        let bpmMethod = settings.getFieldValue("catjam-webm-bpm-method");
-        let bpmToUse = trackBPM;
-        if (bpmMethod !== "Track BPM") {
-            console.log("[CAT-JAM] Using danceability, energy and track BPM to calculate better BPM");
-            bpmToUse = await getBetterBPM(trackBPM);
-            console.log("[CAT-JAM] Better BPM:", bpmToUse)
-        }
-        let playbackRate = 1;
-        if (bpmToUse) {
-            playbackRate = bpmToUse / videoDefaultBPM;
-        }
-        console.log("[CAT-JAM] Track BPM:", trackBPM)
-        console.log("[CAT-JAM] Cat jam synchronized, playback rate set to:", playbackRate)
+const settings = new SettingsSection("Kamiping Settings", "kamiping-settings");
+const ELEMENT_ID = "kamiping-sprite";
+const FALLBACK_BPM = 120;
 
-        return playbackRate; // Return the calculated playback rate
-    } else {
-        console.warn("[CAT-JAM] BPM data not available for this track, cat will not be jamming accurately :(");
-        return 1; // Return default playback rate if BPM data is not available
-    }
+let audioData: any = null; // audio analysis of the current track
+let audioDataUri: string | null = null; // track the analysis belongs to
+let currentFrame = -1;
+
+function getNumberSetting(id: string, fallback: number): number {
+    const value = Number(settings.getFieldValue(id));
+    return Number.isFinite(value) && String(settings.getFieldValue(id) ?? "").trim() !== "" ? value : fallback;
 }
 
-// Function that fetches audio data from "wg://audio-attributes/v1/audio-analysis/" with retry handling
-async function fetchAudioData(retryDelay = 200, maxRetries = 10) {
+function getBeatsPerCycle(): number {
+    const value = Number(String(settings.getFieldValue("kamiping-beats-per-cycle") ?? "2"));
+    return value > 0 ? value : 2;
+}
+
+// Fetch audio analysis (beats, tempo) with retries
+async function fetchAudioData(uri?: string, retryDelay = 200, maxRetries = 10): Promise<any> {
     try {
-        let audioData = await Spicetify.getAudioData();
-        return audioData;
+        return await Spicetify.getAudioData(uri);
     } catch (error) {
-        if (typeof error === "object" && error !== null && 'message' in error) {
-            const message = error.message;
-            
-            if (message.includes("Cannot read properties of undefined") && maxRetries > 0) {
-                console.log("[CAT-JAM] Retrying to fetch audio data...");
-                await new Promise(resolve => setTimeout(resolve, retryDelay));
-                return fetchAudioData(retryDelay, maxRetries - 1); // Retry fetching audio data
-            }
-        } else {
-            console.warn(`[CAT-JAM] Error fetching audio data: ${error}`);
+        if (maxRetries > 0) {
+            await new Promise(resolve => setTimeout(resolve, retryDelay));
+            return fetchAudioData(uri, retryDelay, maxRetries - 1);
         }
-        return null; // Return default playback rate on failure
+        console.warn("[KAMIPING] Could not fetch audio data, falling back to fixed BPM:", error);
+        return null;
     }
 }
 
-// Function to synchronize video playback timing with the music's beats
-async function syncTiming(startTime, progress) {
-    const videoElement = document.getElementById('catjam-webm') as HTMLVideoElement;
-    if (videoElement) {
-        if (Spicetify.Player.isPlaying()) {
-            progress = progress / 1000; // Convert progress from milliseconds to seconds
-
-            if (audioData && audioData.beats) {
-                // Find the nearest upcoming beat based on current progress
-                const upcomingBeat = audioData.beats.find(beat => beat.start > progress);
-                if (upcomingBeat) {
-                    const operationTime = performance.now() - startTime; // Time taken for the operation
-                    const delayUntilNextBeat = Math.max(0, (upcomingBeat.start - progress) * 1000 - operationTime); // Calculate delay until the next beat
-                    
-                    setTimeout(() => {
-                        videoElement.currentTime = 0; // Reset video to start
-                        videoElement.play(); // Play the video
-                    }, delayUntilNextBeat);
-                } else {
-                    videoElement.currentTime = 0; // Reset video to start if no upcoming beat
-                    videoElement.play();
-                }
-                console.log("[CAT-JAM] Resynchronized to nearest beat");
-            } else {
-                videoElement.currentTime = 0; // Play the video without delay if no beat information
-                videoElement.play();
-            }
-        } else {
-            videoElement.pause(); // Pause the video if Spotify is not playing
-        }
-    } else {
-        console.error("[CAT-JAM] Video element not found.");
-    }
+async function loadAudioDataForCurrentTrack() {
+    const uri = Spicetify.Player.data?.item?.uri ?? null;
+    audioData = null;
+    audioDataUri = uri;
+    if (!uri) return;
+    const data = await fetchAudioData(uri);
+    if (audioDataUri !== uri) return; // track changed while fetching
+    audioData = data;
+    console.log("[KAMIPING] Audio data loaded:", {
+        tempo: data?.track?.tempo,
+        beats: data?.beats?.length,
+    });
 }
 
-// Function to wait for a specific DOM element to appear before proceeding
-async function waitForElement(selector, maxAttempts = 50, interval = 100) {
-    let attempts = 0;
-    while (attempts < maxAttempts) {
-        const element = document.querySelector(selector); // Attempt to find the element
-        if (element) {
-            return element; // Return the element if found
+// Continuous beat position (beat index + fraction) at the given song time in seconds
+function beatPositionAt(seconds: number): number {
+    const beats = audioData?.beats;
+    if (beats && beats.length > 1) {
+        if (seconds < beats[0].start) {
+            const firstDuration = beats[1].start - beats[0].start;
+            return (seconds - beats[0].start) / firstDuration;
         }
-        await new Promise(resolve => setTimeout(resolve, interval)); // Wait for a specified interval before trying again
-        attempts++;
+        // Binary search for the last beat starting at or before `seconds`
+        let lo = 0;
+        let hi = beats.length - 1;
+        while (lo < hi) {
+            const mid = (lo + hi + 1) >> 1;
+            if (beats[mid].start <= seconds) lo = mid;
+            else hi = mid - 1;
+        }
+        const beat = beats[lo];
+        const next = beats[lo + 1];
+        const duration = next ? next.start - beat.start : beat.duration || (beats[lo].start - beats[lo - 1].start);
+        return lo + (seconds - beat.start) / duration;
     }
-    throw new Error(`Element ${selector} not found after ${maxAttempts} attempts.`); // Throw error if element not found within attempts
+    const bpm = audioData?.track?.tempo || getNumberSetting("kamiping-fallback-bpm", FALLBACK_BPM);
+    return (seconds * bpm) / 60;
 }
 
-// Function that creates the WebM video and sets initial BPM and play state
-async function createWebMVideo() {
+function frameAt(progressMs: number): number {
+    const offsetMs = getNumberSetting("kamiping-offset-ms", 0);
+    const beatPos = beatPositionAt((progressMs + offsetMs) / 1000);
+    const cyclePos = beatPos / getBeatsPerCycle();
+    // +0.5 so the hit frame is centered on the beat rather than starting at it
+    const frame = Math.floor(cyclePos * HYPER_FRAME_COUNT + 0.5);
+    return ((frame % HYPER_FRAME_COUNT) + HYPER_FRAME_COUNT) % HYPER_FRAME_COUNT;
+}
+
+function renderLoop() {
+    const element = document.getElementById(ELEMENT_ID);
+    if (element) {
+        const frame = frameAt(Spicetify.Player.getProgress());
+        if (frame !== currentFrame) {
+            currentFrame = frame;
+            element.style.backgroundPositionX = `${(frame * 100) / (HYPER_FRAME_COUNT - 1)}%`;
+        }
+    }
+    requestAnimationFrame(renderLoop);
+}
+
+async function waitForElement(selector: string, maxAttempts = 50, interval = 100) {
+    for (let attempts = 0; attempts < maxAttempts; attempts++) {
+        const element = document.querySelector(selector);
+        if (element) return element;
+        await new Promise(resolve => setTimeout(resolve, interval));
+    }
+    throw new Error(`Element ${selector} not found after ${maxAttempts} attempts.`);
+}
+
+async function createSpriteElement() {
     try {
-        const bottomPlayerClass = '.main-nowPlayingBar-right' // Selector for the bottom player
-        const leftLibraryClass = '.main-yourLibraryX-libraryItemContainer' // Selector for the left library
-        let leftLibraryVideoSize = Number(settings.getFieldValue("catjam-webm-position-left-size")); // Get the left library video size
-        if (!leftLibraryVideoSize) {
-            leftLibraryVideoSize = 100; // Default size of the video on the left library
-        }
-        const bottomPlayerStyle = 'width: 65px; height: 65px;'; // Style for the bottom player video
-        let leftLibraryStyle = `width: ${leftLibraryVideoSize}%; max-width: 300px; height: auto; max-height: 100%; position: absolute; bottom: 0; pointer-events: none; z-index: 1;` // Style for the left library video
-        let selectedPosition = settings.getFieldValue("catjam-webm-position"); // Get the selected position for the video
+        const bottomPlayerClass = ".main-nowPlayingBar-right";
+        const leftLibraryClass = ".main-yourLibraryX-libraryItemContainer";
+        const leftSize = getNumberSetting("kamiping-left-size", 100);
+        const commonStyle = `aspect-ratio: 16 / 9; background-image: url("${hyperSprite}"); background-size: ${HYPER_FRAME_COUNT * 100}% 100%; background-repeat: no-repeat;`;
+        const bottomPlayerStyle = `${commonStyle} height: 65px; flex-shrink: 0;`;
+        const leftLibraryStyle = `${commonStyle} width: ${leftSize}%; max-width: 300px; position: absolute; bottom: 0; pointer-events: none; z-index: 1;`;
+        const isBottom = settings.getFieldValue("kamiping-position") === "Bottom (Player)";
 
-        let targetElementSelector = selectedPosition === 'Bottom (Player)' ? bottomPlayerClass : leftLibraryClass;
-        let elementStyles = selectedPosition === 'Bottom (Player)' ? bottomPlayerStyle : leftLibraryStyle;
-        const targetElement = await waitForElement(targetElementSelector); // Wait until the target element is available
+        const targetElement = await waitForElement(isBottom ? bottomPlayerClass : leftLibraryClass);
+        document.getElementById(ELEMENT_ID)?.remove();
 
-        // Remove any existing video element to avoid duplicates
-        const existingVideo = document.getElementById('catjam-webm');
-        if (existingVideo) {
-            existingVideo.remove();
-        }
-        
-        //
-        let videoURL = String(settings.getFieldValue("catjam-webm-link"));
-        
-        if (!videoURL) {
-            videoURL = "https://github.com/BlafKing/spicetify-cat-jam-synced/raw/main/src/resources/catjam.webm"
-        }
-
-        // Create a new video element to be inserted
-        const videoElement = document.createElement('video');
-        videoElement.setAttribute('loop', 'true'); // Video loops continuously
-        videoElement.setAttribute('autoplay', 'true'); // Video starts automatically
-        videoElement.setAttribute('muted', 'true'); // Video is muted
-        videoElement.setAttribute('style', elementStyles);
-        videoElement.src = videoURL; // Set the source of the video
-        videoElement.id = 'catjam-webm'; // Assign an ID to the video element
-
-        audioData = await fetchAudioData(); // Fetch audio data
-        videoElement.playbackRate = await getPlaybackRate(audioData); // Adjust playback rate based on the song's BPM
-        // Insert the video element into the target element in the DOM
-        if (targetElement.firstChild) {
-            targetElement.insertBefore(videoElement, targetElement.firstChild);
-        } else {
-            targetElement.appendChild(videoElement);
-        }
-        // Control video playback based on whether Spotify is currently playing music
-        if (Spicetify.Player.isPlaying()) {
-            videoElement.play();
-        } else {
-            videoElement.pause();
-        }
+        const element = document.createElement("div");
+        element.id = ELEMENT_ID;
+        element.setAttribute("style", isBottom ? bottomPlayerStyle : leftLibraryStyle);
+        currentFrame = -1;
+        targetElement.insertBefore(element, targetElement.firstChild);
     } catch (error) {
-        console.error("[CAT-JAM] Could not create cat-jam video element: ", error);
+        console.error("[KAMIPING] Could not create element: ", error);
     }
 }
 
-async function getBetterBPM(currentBPM) {
-    let betterBPM = currentBPM
-    try {
-        const currentSongDataUri = Spicetify.Player.data?.item?.uri;
-        if (!currentSongDataUri) {
-            setTimeout(getBetterBPM, 200);
-            return;
-        }
-        const uriFinal = currentSongDataUri.split(":")[2];
-        const res = await Spicetify.CosmosAsync.get("https://api.spotify.com/v1/audio-features/" + uriFinal);
-        const danceability = Math.round(100 * res.danceability);
-        const energy = Math.round(100 * res.energy);
-        betterBPM = calculateBetterBPM(danceability, energy, currentBPM)
-    } catch (error) {
-        console.error("[CAT-JAM] Could not get audio features: ", error);
-    } finally {
-        return betterBPM;
-    }
-}
-
-// Function to calculate a better BPM based on danceability and energy
-function calculateBetterBPM(danceability, energy, currentBPM) {
-    let danceabilityWeight = 0.9;
-    let energyWeight = 0.6;
-    let bpmWeight = 0.6;
-    const energyTreshold = 0.5;
-    let danceabilityTreshold = 0.5;
-    const maxBPM = 100;
-    let bpmThreshold = 0.8; // 80 bpm
-
-    const normalizedBPM = currentBPM / 100;
-    const normalizedDanceability = danceability / 100;
-    const normalizedEnergy = energy / 100;
-
-    if (normalizedDanceability < danceabilityTreshold){
-        danceabilityWeight *= normalizedDanceability;
-    }
-
-    if (normalizedEnergy < energyTreshold){
-        energyWeight *= normalizedEnergy;
-    }
-    // increase bpm weight if the song is slow
-    if (normalizedBPM < bpmThreshold){
-        bpmWeight = 0.9;
-    }
-
-    const weightedAverage = (normalizedDanceability * danceabilityWeight + normalizedEnergy * energyWeight + normalizedBPM * bpmWeight) / (1 - danceabilityWeight + 1 - energyWeight + bpmWeight);
-    let betterBPM = weightedAverage * maxBPM;
-
-    console.log({danceabilityWeight, energyWeight, currentBPM, weightedAverage, betterBPM, bpmWeight})
-
-    const betterBPMForFasterSongs = settings.getFieldValue("catjam-webm-bpm-method-faster-songs") !== "Track BPM";
-    if (betterBPM > currentBPM) {
-        if (betterBPMForFasterSongs){
-            betterBPM = (betterBPM + currentBPM) / 2;
-        } else {
-            betterBPM = currentBPM;
-        }
-    }
-
-    if (betterBPM < currentBPM) {
-        betterBPM = Math.max(betterBPM, 70);
-    }
-
-    return betterBPM;
-}
-
-// Main function to initialize and manage the Spicetify app extension
 async function main() {
-    // Continuously check until the Spicetify Player and audio data APIs are available
-    while (!Spicetify?.Player?.addEventListener || !Spicetify?.getAudioData) {
-        await new Promise(resolve => setTimeout(resolve, 100)); // Wait for 100ms before checking again
+    while (!Spicetify?.Player?.addEventListener || !Spicetify?.getAudioData || !Spicetify?.Player?.getProgress) {
+        await new Promise(resolve => setTimeout(resolve, 100));
     }
-    console.log("[CAT-JAM] Extension loaded.");
-    let audioData; // Initialize audio data variable
+    console.log("[KAMIPING] Extension loaded.");
 
-    // Create Settings UI
-    settings.addInput("catjam-webm-link", "Custom webM video URL (Link does not work if no video shows)", "");
-    settings.addInput("catjam-webm-bpm", "Custom default BPM of webM video (Example: 135.48)", "");
-    settings.addDropDown("catjam-webm-position", "Position where webM video should be rendered", ['Bottom (Player)', 'Left (Library)'], 0);
-    settings.addDropDown("catjam-webm-bpm-method", "Method to calculate better BPM for slower songs", ['Track BPM', 'Danceability, Energy and Track BPM'], 0);
-    settings.addDropDown("catjam-webm-bpm-method-faster-songs", "Method to calculate better BPM for faster songs", ['Track BPM', 'Danceability, Energy and Track BPM'], 0);
-    settings.addInput("catjam-webm-position-left-size", "Size of webM video on the left library (Only works for left library, Default: 100)", "");
-    settings.addButton("catjam-reload", "Reload custom values", "Save and reload", () => {createWebMVideo();});
+    settings.addDropDown("kamiping-position", "Position", ["Bottom (Player)", "Left (Library)"], 0);
+    settings.addDropDown("kamiping-beats-per-cycle", "Beats per head-shake cycle (left+right). 2 = shake on every beat, 4 = half speed, 1 = double speed", ["1", "2", "4"], 1);
+    settings.addInput("kamiping-offset-ms", "Timing offset in ms (positive = earlier, negative = later; Default: 0)", "");
+    settings.addInput("kamiping-fallback-bpm", "BPM used when the track has no beat data (Default: 120)", "");
+    settings.addInput("kamiping-left-size", "Size on the left library in % (Left only, Default: 100)", "");
+    settings.addButton("kamiping-reload", "Apply position / size", "Save and reload", () => { createSpriteElement(); });
     settings.pushSettings();
 
-    // Create initial WebM video
-    createWebMVideo();
+    await createSpriteElement();
+    loadAudioDataForCurrentTrack();
+    requestAnimationFrame(renderLoop);
 
-    Spicetify.Player.addEventListener("onplaypause", async () => {
-        const startTime = performance.now();
-        let progress = Spicetify.Player.getProgress();
-        lastProgress = progress;
-        syncTiming(startTime, progress); // Synchronize video timing with the current progress
-    });
-    
-    let lastProgress = 0; // Initialize last known progress
-    Spicetify.Player.addEventListener("onprogress", async () => {
-        const currentTime = performance.now();
-        let progress = Spicetify.Player.getProgress();
-        
-        // Check if a significant skip in progress has occurred or if a significant time has passed
-        if (Math.abs(progress - lastProgress) >= 500) {
-            syncTiming(currentTime, progress); // Synchronize video timing again
-        }
-        lastProgress = progress; // Update last known progress
-    });
-
-    Spicetify.Player.addEventListener("songchange", async () => {
-        const startTime = performance.now(); // Record the start time for the operation
-        lastProgress = Spicetify.Player.getProgress();
-
-        const videoElement = document.getElementById('catjam-webm')as HTMLVideoElement;
-        if (videoElement) {
-            audioData = await fetchAudioData(); // Fetch current audio data
-            console.log("[CAT-JAM] Audio data fetched:", audioData);
-            if (audioData && audioData.beats && audioData.beats.length > 0) {
-                const firstBeatStart = audioData.beats[0].start; // Get start time of the first beat
-                
-                // Adjust video playback rate based on the song's BPM
-                videoElement.playbackRate = await getPlaybackRate(audioData);
-    
-                const operationTime = performance.now() - startTime; // Calculate time taken for operations
-                const delayUntilFirstBeat = Math.max(0, firstBeatStart * 1000 - operationTime); // Calculate delay until the first beat
-    
-                setTimeout(() => {
-                    videoElement.currentTime = 0; // Ensure video starts from the beginning
-                    videoElement.play(); // Play the video
-                }, delayUntilFirstBeat);
-            } else {
-                videoElement.playbackRate = await getPlaybackRate(audioData); // Set playback rate even if no beat information
-                videoElement.currentTime = 0; // Ensure video starts from the beginning
-                videoElement.play(); // Play the video
-            }
-        } else {
-            console.error("[CAT-JAM] Video element not found.");
-        }
+    Spicetify.Player.addEventListener("songchange", () => {
+        loadAudioDataForCurrentTrack();
     });
 }
 
-export default main; // Export the main function for use in the application
+export default main;
